@@ -285,6 +285,54 @@ fn collect_scripts(mut paths: Vec<std::path::PathBuf>) -> Vec<CollectedScript> {
         .collect()
 }
 
+/// Keep the logical name for type inference and graph lookups, and the
+/// physical path for source links. An exact name keeps its shallowest match.
+fn align_script_names(
+    project: &Project,
+    scripts: &mut [CollectedScript],
+) -> Result<(), m1_typecheck::project::LoadError> {
+    use m1_typecheck::project::LoadError;
+
+    let mut folded = BTreeMap::<String, Vec<usize>>::new();
+    for (index, script) in scripts.iter().enumerate() {
+        folded
+            .entry(script.name.to_ascii_lowercase())
+            .or_default()
+            .push(index);
+    }
+    let mut selected = BTreeMap::new();
+    for name in project
+        .symbols()
+        .iter()
+        .filter(|symbol| is_function(symbol.kind))
+        .filter_map(|symbol| symbol.filename.as_deref())
+    {
+        let Some(matches) = folded.get(&name.to_ascii_lowercase()) else {
+            continue;
+        };
+        let index = match matches.iter().find(|&&index| scripts[index].name == name) {
+            Some(&index) => index,
+            None if matches.len() == 1 => matches[0],
+            None => {
+                return Err(LoadError::Parse(format!(
+                    "ambiguous script filename {name}"
+                )));
+            }
+        };
+        if let Some(previous) = selected.insert(index, name)
+            && previous != name
+        {
+            return Err(LoadError::Parse(format!(
+                "conflicting script filenames {previous} and {name}"
+            )));
+        }
+    }
+    for (index, name) in selected {
+        scripts[index].name = name.to_string();
+    }
+    Ok(())
+}
+
 /// Index the collected scripts by base name, first-wins. Because
 /// [`collect_scripts`] visits a directory's files before its subdirectories, a
 /// script directly under the project dir shadows a deeper same-named one — the
@@ -322,7 +370,8 @@ pub fn load(
             .augment_dbc(&path, &relative)
             .map_err(|e| m1_typecheck::project::LoadError::Parse(format!("{relative}: {e}")))?;
     }
-    let scripts = collect_scripts(files.scripts);
+    let mut scripts = collect_scripts(files.scripts);
+    align_script_names(&project, &mut scripts)?;
     // `parse_all` wants `(basename, source)` pairs; build them from the scripts
     // we already read into memory rather than reading the files a second time.
     let script_pairs: Vec<(String, String)> = scripts

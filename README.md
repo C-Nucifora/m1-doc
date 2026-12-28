@@ -20,8 +20,10 @@ The generator loads CAN databases (`.m1dbc`) alongside scripts under the
 selected project. Markdown, HTML and JSON include the messages, identifiers,
 signal layouts, units and ranges. Review this inventory before publishing.
 Discovery skips nested projects, `.git` and symlinks and accepts mixed-case
-file extensions. If a database cannot be read or parsed, generation stops
-before replacing output and reports its project-relative path.
+file extensions. Script declarations prefer exact filenames, then a unique
+case-insensitive match. Source links keep the spelling on disk. Ambiguous
+matches and unreadable or malformed databases stop generation before any
+output is replaced.
 
 **Scoped generation.** `--only-security Tune,Calibration` restricts the output to
 symbols at the given access level(s); `--only-tag <tag>` restricts to symbols

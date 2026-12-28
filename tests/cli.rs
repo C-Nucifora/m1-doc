@@ -526,3 +526,55 @@ fn graph_with_real_but_edgeless_group_succeeds() {
         "the real group's subsystem page must render:\n{graph}"
     );
 }
+
+#[test]
+fn mixed_case_scripts_keep_their_links_annotations_and_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let xml = FIXTURE_XML.replace(
+        "</List>",
+        r#"<Component Classname="BuiltIn.FuncUser" Filename="Update.m1scr" Name="Root.Engine.Update"/></List>"#,
+    );
+    std::fs::write(root.join("Project.m1prj"), xml).unwrap();
+    std::fs::create_dir(root.join("Scripts")).unwrap();
+    std::fs::write(
+        root.join("Scripts/UPDATE.M1SCR"),
+        "// @m1:requires-finite\nOut = 42;\n",
+    )
+    .unwrap();
+    let generate = |format: &str| {
+        let mut command = Command::cargo_bin("m1-doc").unwrap();
+        command.current_dir(root).args([
+            "--project",
+            "Project.m1prj",
+            "--out",
+            "docs",
+            "--format",
+            format,
+            "--include-source",
+        ]);
+        command
+    };
+    generate("both").assert().success();
+    for ext in ["md", "html"] {
+        let page = std::fs::read_to_string(root.join(format!("docs/Root.Engine.{ext}"))).unwrap();
+        for value in ["Scripts/UPDATE.M1SCR", "Out = 42;", "requires-finite"] {
+            assert!(page.contains(value), "{value} missing in {ext}");
+        }
+    }
+    generate("json").assert().success();
+    let output = root.join("docs/m1-doc.json");
+    let before = std::fs::read_to_string(&output).unwrap();
+    assert!(before.contains("\"return_type\": \"integer\""));
+    assert!(before.contains("Scripts/UPDATE.M1SCR"));
+    std::fs::write(root.join("update.M1SCR"), "Out = 13.5;").unwrap();
+    let error = generate("json").assert().code(1);
+    assert!(String::from_utf8_lossy(&error.get_output().stderr).contains("ambiguous script"));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), before);
+    std::fs::create_dir(root.join("Exact")).unwrap();
+    std::fs::write(root.join("Exact/Update.m1scr"), "Out = 5.5;").unwrap();
+    generate("json").assert().success();
+    let after = std::fs::read_to_string(output).unwrap();
+    assert!(after.contains("Exact/Update.m1scr"));
+    assert!(after.contains("\"return_type\": \"float\""));
+}
