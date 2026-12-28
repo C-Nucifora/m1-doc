@@ -1,4 +1,5 @@
 mod diagram;
+mod discovery;
 mod escape;
 mod graph;
 mod html;
@@ -81,16 +82,7 @@ fn resolve_project(arg: Option<PathBuf>) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("M1_PROJECT") {
         return Some(PathBuf::from(p));
     }
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        let candidate = dir.join("Project.m1prj");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        if !dir.pop() {
-            return None;
-        }
-    }
+    discovery::nearest_project(&std::env::current_dir().ok()?)
 }
 
 /// Levenshtein edit distance between two strings, used to suggest the closest

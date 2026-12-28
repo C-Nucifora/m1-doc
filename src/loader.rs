@@ -167,7 +167,18 @@ fn object_doc(sym: &Symbol, table: &SymbolTable) -> ObjectDoc {
         anchor: anchor_slug(&sym.path),
         class: sym.class.clone(),
         members,
-        def_line: sym.def_line,
+        // A database wrapper is defined in its .m1dbc file. Its line
+        // number cannot be linked against the project declaration file.
+        def_line: if sym.classname.as_deref() == Some("BuiltIn.CAN.DBC")
+            && sym.filename.as_deref().is_some_and(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(m1_workspace::DBC_EXT))
+            }) {
+            None
+        } else {
+            sym.def_line
+        },
     }
 }
 
@@ -193,7 +204,7 @@ fn can_message_doc(sym: &Symbol, table: &SymbolTable) -> CanMessageDoc {
     let mut signals: Vec<CanSignalDoc> = table
         .immediate_children(&sym.path)
         .iter()
-        .filter(|c| is_can_signal(c))
+        .filter(|c| is_can_signal(c) && c.filename == sym.filename)
         .map(|c| can_signal_doc(c))
         .collect();
     // Frame order: by start bit, then path for a stable tie-break.
@@ -260,48 +271,18 @@ struct CollectedScript {
     path: std::path::PathBuf,
 }
 
-/// Collect every `.m1scr` file under `dir` (recursively). Files in a directory
-/// are visited before its subdirectories, so a script directly under `dir`
-/// precedes a same-named one nested deeper — matching the "direct first, then
-/// recursive walk" preference of the old `resolve_script`. The source is read
-/// with lossy UTF-8 decoding to handle Windows-1252 encoded files without
-/// aborting the entire collection.
-fn collect_scripts(dir: &std::path::Path) -> Vec<CollectedScript> {
-    let mut out = Vec::new();
-    collect_scripts_rec(dir, &mut out);
-    out
-}
-
-fn collect_scripts_rec(dir: &std::path::Path, out: &mut Vec<CollectedScript>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    // Visit files before recursing so a shallower script wins a base-name
-    // collision over a deeper one (see `script_by_name`).
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            subdirs.push(path);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("m1scr") {
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            // MoTeC writes `.m1scr` in Windows-1252 for non-ASCII bytes, so a
-            // raw UTF-8 read mojibakes a `°`/`µ`. Use the shared tolerant decode
-            // (the same one the rest of the toolchain reads MoTeC text with); an
-            // unreadable file degrades to empty rather than aborting the run.
+/// Keep the shallowest script first when two directories contain the
+/// same filename. Discovery already sorts equal-depth paths lexically.
+fn collect_scripts(mut paths: Vec<std::path::PathBuf>) -> Vec<CollectedScript> {
+    paths.sort_by_key(|p| p.components().count());
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_string();
             let source = m1_workspace::read_text(&path).unwrap_or_default();
-            out.push(CollectedScript { name, source, path });
-        }
-    }
-    for sub in subdirs {
-        collect_scripts_rec(&sub, out);
-    }
+            Some(CollectedScript { name, source, path })
+        })
+        .collect()
 }
 
 /// Index the collected scripts by base name, first-wins. Because
@@ -333,7 +314,15 @@ pub fn load(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let scripts = collect_scripts(project_dir);
+    let files = crate::discovery::discover_project_files(project_dir)
+        .map_err(m1_typecheck::project::LoadError::Io)?;
+    for path in files.dbcs {
+        let relative = relative_source_path(project_dir, &path);
+        project
+            .augment_dbc(&path, &relative)
+            .map_err(|e| m1_typecheck::project::LoadError::Parse(format!("{relative}: {e}")))?;
+    }
+    let scripts = collect_scripts(files.scripts);
     // `parse_all` wants `(basename, source)` pairs; build them from the scripts
     // we already read into memory rather than reading the files a second time.
     let script_pairs: Vec<(String, String)> = scripts
@@ -1060,7 +1049,8 @@ mod tests {
         fs::write(dir.path().join("Dup.m1scr"), "// root\n").unwrap();
         fs::write(nested.join("Dup.m1scr"), "// nested\n").unwrap();
 
-        let scripts = collect_scripts(dir.path());
+        let files = crate::discovery::discover_project_files(dir.path()).unwrap();
+        let scripts = collect_scripts(files.scripts);
         let by_name = script_by_name(&scripts);
         let chosen = by_name.get("Dup.m1scr").expect("Dup.m1scr collected");
         assert_eq!(
