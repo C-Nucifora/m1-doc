@@ -16,6 +16,15 @@ m1-doc --project path/to/Project.m1prj --out site --format both
 canonical output; HTML is rendered from it (so the two never diverge) into a
 self-contained site.
 
+The generator loads CAN databases (`.m1dbc`) alongside scripts under the
+selected project. Markdown, HTML and JSON include the messages, identifiers,
+signal layouts, units and ranges. Review this inventory before publishing.
+Discovery skips nested projects, `.git` and symlinks and accepts mixed-case
+file extensions. Script declarations prefer exact filenames, then a unique
+case-insensitive match. Source links keep the spelling on disk. Ambiguous
+matches and unreadable or malformed databases stop generation before any
+output is replaced.
+
 **Scoped generation.** `--only-security Tune,Calibration` restricts the output to
 symbols at the given access level(s); `--only-tag <tag>` restricts to symbols
 carrying a tag. Combine them to intersect. A scoped run is symbol-centric — it

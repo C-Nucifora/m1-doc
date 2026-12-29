@@ -167,7 +167,18 @@ fn object_doc(sym: &Symbol, table: &SymbolTable) -> ObjectDoc {
         anchor: anchor_slug(&sym.path),
         class: sym.class.clone(),
         members,
-        def_line: sym.def_line,
+        // A database wrapper is defined in its .m1dbc file. Its line
+        // number cannot be linked against the project declaration file.
+        def_line: if sym.classname.as_deref() == Some("BuiltIn.CAN.DBC")
+            && sym.filename.as_deref().is_some_and(|name| {
+                std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case(m1_workspace::DBC_EXT))
+            }) {
+            None
+        } else {
+            sym.def_line
+        },
     }
 }
 
@@ -193,7 +204,7 @@ fn can_message_doc(sym: &Symbol, table: &SymbolTable) -> CanMessageDoc {
     let mut signals: Vec<CanSignalDoc> = table
         .immediate_children(&sym.path)
         .iter()
-        .filter(|c| is_can_signal(c))
+        .filter(|c| is_can_signal(c) && c.filename == sym.filename)
         .map(|c| can_signal_doc(c))
         .collect();
     // Frame order: by start bit, then path for a stable tie-break.
@@ -260,48 +271,72 @@ struct CollectedScript {
     path: std::path::PathBuf,
 }
 
-/// Collect every `.m1scr` file under `dir` (recursively). Files in a directory
-/// are visited before its subdirectories, so a script directly under `dir`
-/// precedes a same-named one nested deeper — matching the "direct first, then
-/// recursive walk" preference of the old `resolve_script`. The source is read
-/// with lossy UTF-8 decoding to handle Windows-1252 encoded files without
-/// aborting the entire collection.
-fn collect_scripts(dir: &std::path::Path) -> Vec<CollectedScript> {
-    let mut out = Vec::new();
-    collect_scripts_rec(dir, &mut out);
-    out
+/// Keep the shallowest script first when two directories contain the
+/// same filename. Discovery already sorts equal-depth paths lexically.
+fn collect_scripts(mut paths: Vec<std::path::PathBuf>) -> std::io::Result<Vec<CollectedScript>> {
+    paths.sort_by_key(|p| p.components().count());
+    let mut scripts = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let source = m1_workspace::read_text(&path)
+            .map_err(|error| crate::discovery::at_path(&path, error))?;
+        scripts.push(CollectedScript {
+            name: name.to_owned(),
+            source,
+            path,
+        });
+    }
+    Ok(scripts)
 }
 
-fn collect_scripts_rec(dir: &std::path::Path, out: &mut Vec<CollectedScript>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    // Visit files before recursing so a shallower script wins a base-name
-    // collision over a deeper one (see `script_by_name`).
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            subdirs.push(path);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("m1scr") {
-            let Some(name) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            // MoTeC writes `.m1scr` in Windows-1252 for non-ASCII bytes, so a
-            // raw UTF-8 read mojibakes a `°`/`µ`. Use the shared tolerant decode
-            // (the same one the rest of the toolchain reads MoTeC text with); an
-            // unreadable file degrades to empty rather than aborting the run.
-            let source = m1_workspace::read_text(&path).unwrap_or_default();
-            out.push(CollectedScript { name, source, path });
+/// Keep the logical name for type inference and graph lookups, and the
+/// physical path for source links. An exact name keeps its shallowest match.
+fn align_script_names(
+    project: &Project,
+    scripts: &mut [CollectedScript],
+) -> Result<(), m1_typecheck::project::LoadError> {
+    use m1_typecheck::project::LoadError;
+
+    let mut folded = BTreeMap::<String, Vec<usize>>::new();
+    for (index, script) in scripts.iter().enumerate() {
+        folded
+            .entry(script.name.to_ascii_lowercase())
+            .or_default()
+            .push(index);
+    }
+    let mut selected = BTreeMap::new();
+    for name in project
+        .symbols()
+        .iter()
+        .filter(|symbol| is_function(symbol.kind))
+        .filter_map(|symbol| symbol.filename.as_deref())
+    {
+        let Some(matches) = folded.get(&name.to_ascii_lowercase()) else {
+            continue;
+        };
+        let index = match matches.iter().find(|&&index| scripts[index].name == name) {
+            Some(&index) => index,
+            None if matches.len() == 1 => matches[0],
+            None => {
+                return Err(LoadError::Parse(format!(
+                    "ambiguous script filename {name}"
+                )));
+            }
+        };
+        if let Some(previous) = selected.insert(index, name)
+            && previous != name
+        {
+            return Err(LoadError::Parse(format!(
+                "conflicting script filenames {previous} and {name}"
+            )));
         }
     }
-    for sub in subdirs {
-        collect_scripts_rec(&sub, out);
+    for (index, name) in selected {
+        scripts[index].name = name.to_string();
     }
+    Ok(())
 }
 
 /// Index the collected scripts by base name, first-wins. Because
@@ -333,7 +368,17 @@ pub fn load(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let scripts = collect_scripts(project_dir);
+    let files = crate::discovery::discover_project_files(project_dir)
+        .map_err(m1_typecheck::project::LoadError::Io)?;
+    for path in files.dbcs {
+        let relative = relative_source_path(project_dir, &path);
+        project
+            .augment_dbc(&path, &relative)
+            .map_err(|e| m1_typecheck::project::LoadError::Parse(format!("{relative}: {e}")))?;
+    }
+    let mut scripts =
+        collect_scripts(files.scripts).map_err(m1_typecheck::project::LoadError::Io)?;
+    align_script_names(&project, &mut scripts)?;
     // `parse_all` wants `(basename, source)` pairs; build them from the scripts
     // we already read into memory rather than reading the files a second time.
     let script_pairs: Vec<(String, String)> = scripts
@@ -1060,7 +1105,8 @@ mod tests {
         fs::write(dir.path().join("Dup.m1scr"), "// root\n").unwrap();
         fs::write(nested.join("Dup.m1scr"), "// nested\n").unwrap();
 
-        let scripts = collect_scripts(dir.path());
+        let files = crate::discovery::discover_project_files(dir.path()).unwrap();
+        let scripts = collect_scripts(files.scripts).unwrap();
         let by_name = script_by_name(&scripts);
         let chosen = by_name.get("Dup.m1scr").expect("Dup.m1scr collected");
         assert_eq!(
