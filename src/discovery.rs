@@ -46,7 +46,7 @@ pub fn discover_project_files(root: &Path) -> io::Result<ProjectFiles> {
     Ok(files)
 }
 
-fn at_path(path: &Path, error: io::Error) -> io::Error {
+pub(crate) fn at_path(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 

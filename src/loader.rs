@@ -273,16 +273,22 @@ struct CollectedScript {
 
 /// Keep the shallowest script first when two directories contain the
 /// same filename. Discovery already sorts equal-depth paths lexically.
-fn collect_scripts(mut paths: Vec<std::path::PathBuf>) -> Vec<CollectedScript> {
+fn collect_scripts(mut paths: Vec<std::path::PathBuf>) -> std::io::Result<Vec<CollectedScript>> {
     paths.sort_by_key(|p| p.components().count());
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let name = path.file_name()?.to_str()?.to_string();
-            let source = m1_workspace::read_text(&path).unwrap_or_default();
-            Some(CollectedScript { name, source, path })
-        })
-        .collect()
+    let mut scripts = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let source = m1_workspace::read_text(&path)
+            .map_err(|error| crate::discovery::at_path(&path, error))?;
+        scripts.push(CollectedScript {
+            name: name.to_owned(),
+            source,
+            path,
+        });
+    }
+    Ok(scripts)
 }
 
 /// Keep the logical name for type inference and graph lookups, and the
@@ -370,7 +376,8 @@ pub fn load(
             .augment_dbc(&path, &relative)
             .map_err(|e| m1_typecheck::project::LoadError::Parse(format!("{relative}: {e}")))?;
     }
-    let mut scripts = collect_scripts(files.scripts);
+    let mut scripts =
+        collect_scripts(files.scripts).map_err(m1_typecheck::project::LoadError::Io)?;
     align_script_names(&project, &mut scripts)?;
     // `parse_all` wants `(basename, source)` pairs; build them from the scripts
     // we already read into memory rather than reading the files a second time.
@@ -1099,7 +1106,7 @@ mod tests {
         fs::write(nested.join("Dup.m1scr"), "// nested\n").unwrap();
 
         let files = crate::discovery::discover_project_files(dir.path()).unwrap();
-        let scripts = collect_scripts(files.scripts);
+        let scripts = collect_scripts(files.scripts).unwrap();
         let by_name = script_by_name(&scripts);
         let chosen = by_name.get("Dup.m1scr").expect("Dup.m1scr collected");
         assert_eq!(
